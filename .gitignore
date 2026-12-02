@@ -13,3 +13,15 @@ dist/
 
 # database backups
 *.db.bak-*
+
+# video files: upload to Drive/Dropbox/OneDrive, do not commit
+*.mov
+*.mp4
+*.m4v
+
+# report temporary/backup files
+report-en.log
+report-v1.docx
+report-before-images.docx
+report-en-before-images.docx
+*截图.png

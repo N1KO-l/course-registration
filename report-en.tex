@@ -1,0 +1,1071 @@
+% !TEX program = pdflatex
+% English version of the DSC5003 course project report.
+% Compile with: pdflatex report-en.tex  (twice, for cross-references)
+% Required packages: geometry, mathptmx, fancyhdr, booktabs, tabularx,
+% array, caption, graphicx, xcolor, listings, hyperref, enumitem, titlesec.
+\documentclass[11pt,letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[letterpaper,left=1.85in,right=1.85in,top=1.6in,bottom=1.3in,
+            headheight=13pt,headsep=0.25in]{geometry}
+\usepackage{mathptmx}
+\usepackage{fancyhdr}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{caption}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage[hidelinks]{hyperref}
+\urlstyle{same}
+
+% ---------- layout ----------
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{6pt}
+\linespread{1.0}
+
+\titleformat{\section}{\fontsize{14}{18}\selectfont\bfseries}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\fontsize{12}{16}\selectfont\bfseries}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\fontsize{11}{15}\selectfont\bfseries}{\thesubsubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt}{6pt}
+\titlespacing*{\subsection}{0pt}{10pt}{3pt}
+\titlespacing*{\subsubsection}{0pt}{6pt}{2pt}
+
+\captionsetup{labelsep=period,labelfont=bf,font=small,justification=raggedright,singlelinecheck=false}
+\captionsetup[figure]{name=Fig.}
+\captionsetup[table]{name=Table}
+
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\newcolumntype{C}{>{\centering\arraybackslash}X}
+
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  backgroundcolor=\color{gray!5},
+  frame=none,
+  aboveskip=4pt,
+  belowskip=4pt
+}
+
+% ---------- headers ----------
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[RO]{Student Course Registration\quad\thepage}
+\fancyhead[LE]{\thepage\quad Sicheng Li et al.}
+\renewcommand{\headrulewidth}{0pt}
+\fancyfoot{}
+
+\let\origunderscore\_
+\renewcommand{\_}{\origunderscore\allowbreak}
+\setlength{\emergencystretch}{2em}
+
+\begin{document}
+
+\thispagestyle{empty}
+
+% ---------- title ----------
+\begin{center}
+{\fontsize{20}{24}\selectfont\bfseries
+Design and Implementation of a Relational Database-Backed\\[2pt]
+Course Registration System: A Design Science Study\par}
+\vspace{10pt}
+{\large Sicheng Li, Mengran Pang, Yichao Wang, Shiyu Mei\par}
+\vspace{4pt}
+{\normalsize DSC5003 Database Systems $\cdot$ Course Project $\cdot$ Group 8\par}
+\end{center}
+
+\vspace{4pt}
+
+% ---------- abstract ----------
+\begin{quote}
+\small
+\noindent\textbf{Abstract.} Course registration is a canonical database application that
+combines relational modeling, multi-user access, and complex integrity constraints. This paper
+follows the design science research paradigm to design and implement a full-stack registration
+system using FastAPI, Vue 3, and SQLite. We (i) identify a transitive dependency
+major $\to$ \mbox{major\_code} in the initial schema and decompose it into a majors dictionary to
+achieve 3NF/BCNF; (ii) enforce capacity, credit, course-count, and temporal-conflict rules on
+the server side; (iii) replace an N+1 aggregation with a correlated subquery; and (iv) evaluate
+performance through an index ablation study and query-plan analysis. On a dataset of 5,000
+students, 200 courses, and 10,000 enrollments, the main queries complete in under 1~ms; removing
+key indexes increases per-course counting from 0.48~ms to 2.39~ms and course-list aggregation
+from 0.89~ms to 30.64~ms, while the N+1 variant issues 200 queries instead of one. The results
+show that normalized schemas, server-side constraints, and index design jointly determine
+correctness and performance in registration systems.
+
+\vspace{4pt}
+\noindent\textbf{Keywords:} relational database; normalization; SQLite; SQLAlchemy; FastAPI;
+course registration
+\end{quote}
+
+% ============================================================
+\section{Project Overview}
+
+\subsection{Background and Motivation}
+Course registration is a data-intensive activity. Students, courses, majors, instructors,
+capacities, class times, and credits are interrelated, and the registration process is subject
+to multiple business constraints. Manual registration or spreadsheets cannot easily guarantee
+consistency: duplicate enrollment, over-capacity classes, temporal conflicts, and incorrect
+statistics are common. Relational databases provide primary keys, foreign keys, uniqueness
+constraints, and transactions as a systematic foundation for these problems~\cite{codd,rg}.
+
+The target users are two roles: teachers, who manage students and courses and can enroll or drop courses for any student, and students, who browse courses, enroll in or drop their own courses, and view their personal timetable. The application goal is to enforce the registration rules centrally while keeping the interface simple and auditable.
+
+Building a registration system on top of a relational database raises three questions: how to
+design a redundancy-free and maintainable schema; how to enforce cross-row and temporal
+constraints reliably on the server side; and how to achieve acceptable response time at a
+moderate scale through indexing and query design. This paper uses the registration scenario of
+City University of Hong Kong (Dongguan) as a case study and builds a runnable, testable, and
+reproducible full-stack system to evaluate these design decisions.
+
+\subsection{Problem Statement and Research Questions}
+The central problem is how to balance schema normalization, constraint enforcement, and query
+performance when building a registration system on a relational database. We decompose it into
+three research questions:
+
+\begin{itemize}[leftmargin=*]
+\item \textbf{RQ1 (data modeling):} How can redundancy and transitive dependencies in the
+initial schema be identified and removed so that core relations reach 3NF/BCNF while preserving
+lossless join and dependency preservation?
+\item \textbf{RQ2 (constraint enforcement):} How can cross-row and temporal
+constraints be enforced reliably on the server side, with foreign keys actually effective?
+These constraints include the five-course limit, temporal conflict, capacity, credits, and
+common/PE restrictions.
+\item \textbf{RQ3 (performance):} What is the impact of index design and ORM query style on the
+latency and query count of typical queries?
+\end{itemize}
+
+\subsection{Contributions}
+The main contributions are as follows:
+\begin{itemize}[leftmargin=*]
+\item \textbf{C1:} A decomposition from an initial schema with a transitive dependency to
+3NF/BCNF, with referential integrity enforced by foreign keys and uniqueness constraints.
+\item \textbf{C2:} A server-side enrollment rule engine covering the five-course limit,
+temporal conflicts, capacity, credits, and common/PE restrictions, validated by 19 automated
+tests.
+\item \textbf{C3:} An index ablation and query-plan study that quantifies the effect of indexes
+on aggregation and course-list queries, plus a query-count experiment for N+1.
+\item \textbf{C4:} Reproducible data generation, migration, cleanup, and benchmark scripts that
+allow the experiments to be rebuilt on other machines.
+\end{itemize}
+
+\subsection{Organization}
+Section~\ref{sec:related} reviews related work. Section~\ref{sec:method} describes the
+methodology and requirements. Section~\ref{sec:design} presents the system design.
+Section~\ref{sec:db} details the database design and query algebra. Section~\ref{sec:impl}
+describes key implementation aspects. Section~\ref{sec:eval} reports the evaluation.
+Section~\ref{sec:disc} discusses findings, limitations, and future work.
+Section~\ref{sec:concl} concludes.
+
+% ============================================================
+\section{Related Work}\label{sec:related}
+
+\subsection{Relational Modeling and Normalization}
+The relational model was introduced by Codd~\cite{codd}, representing data as relations and
+queries as relational algebra. Functional dependencies and normal-form theory provide a formal
+basis for schema design: 3NF removes transitive dependencies of non-prime attributes on
+candidate keys, and BCNF further requires every determinant of a non-trivial dependency to be a
+superkey~\cite{bernstein,rg}. Our schema design and normalization argument build directly on
+this theory.
+
+\subsection{Database-Backed Web Applications and ORMs}
+Modern database applications typically separate presentation, business logic, and persistence.
+Object-relational mapping (ORM) reduces development effort, but careless use can introduce N+1
+queries and implicit loading~\cite{sqlalchemy}. SQLite is an embedded relational database with
+zero configuration, a single-file format, and transactional integrity, which makes it suitable
+for course projects and small-to-medium applications~\cite{sqlite}. We use SQLAlchemy 2.0 as the
+ORM and explicitly use correlated subqueries and joins to avoid common performance pitfalls.
+
+\subsection{Constraint Enforcement in Registration Systems}
+Course registration is a classical database case involving many-to-many relationships, capacity
+constraints, temporal conflicts, and credit rules~\cite{rg}. Single-table CHECK constraints are
+suitable for column-level rules, whereas cross-row and temporal rules usually require
+application logic, triggers, or stored procedures. We choose ordered server-side validation
+within a transaction boundary and use migration and cleanup scripts to keep historical data
+consistent.
+
+\subsection{Positioning of This Work}
+This paper does not propose a new normalization algorithm or index structure. It is an applied
+design science study~\cite{hevner}: it integrates existing relational theory, constraint
+enforcement strategies, and query optimization techniques into a runnable system, and quantifies
+the effect of design decisions through reproducible experiments. The contribution is therefore
+engineering integration, rule modeling, and empirical evaluation rather than theoretical
+novelty.
+
+% ============================================================
+\section{Methodology}\label{sec:method}
+
+\subsection{Design Science Research}
+We follow the design science research framework of Hevner et al.~\cite{hevner}: starting from a
+real problem, we construct a design artifact (the system) and evaluate its effect through
+controlled experiments. The process comprises problem identification, requirements analysis,
+design, implementation, evaluation, and iteration; each iteration corresponds to a schema or
+rule adjustment.
+
+\subsection{Requirements Analysis}
+Requirements are derived from the registration business rules and role separation.
+Table~\ref{tab:requirements} divides them into functional and non-functional requirements.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Functional and non-functional requirements.}
+\label{tab:requirements}
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+Category & ID & Requirement\\
+\midrule
+Functional & F1 & Teachers manage students and courses, including batch import, pagination, and search.\\
+Functional & F2 & Students browse courses, enroll/drop, and view their timetable.\\
+Functional & F3 & Server-side enforcement of major, capacity, credit, five-course, and temporal rules.\\
+Functional & F4 & JWT authentication and teacher/student role-based access control.\\
+Non-functional & N1 & Core relations in 3NF/BCNF; foreign keys actually enforced.\\
+Non-functional & N2 & Main queries below 1~ms at 5,000 students and 10,000 enrollments.\\
+Non-functional & N3 & Reproducible data, tests, and benchmark scripts.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Design and Development Iterations}
+The system went through two main iterations. The first implemented basic CRUD and the enrollment
+flow, but the students relation stored both the major name and its code, creating a transitive
+dependency. The second decomposed the major into a majors dictionary and introduced foreign-key
+enforcement and index optimization. The rule layer was also extended from capacity, major, and
+credit rules to the five-course limit and temporal conflicts, together with a cleanup script for
+historical data. After each iteration, unit tests and benchmarks were run to ensure that
+existing behavior was preserved.
+
+\subsection{Evaluation Design}
+The evaluation addresses the three research questions. RQ1 is answered by functional dependency
+analysis and normal-form classification. RQ2 is answered by rule-coverage tests. RQ3 is answered
+by query latency, index ablation, and query counts. Performance experiments use the same dataset
+and queries, repeat each measurement 20 times, and repeat the measurement on a copy with key
+indexes removed to isolate their effect. Query counts are collected with SQLAlchemy's
+\texttt{before\_cursor\_execute} event.
+
+% ============================================================
+\section{Technical Design}\label{sec:design}
+
+\subsection{Architecture}
+The system uses a separated front-end/back-end architecture, as shown in
+Fig.~\ref{fig:arch}. A Vue 3 single-page application runs in the browser; the Vite development
+server proxies \texttt{/api} requests to the FastAPI backend; the backend accesses SQLite through
+SQLAlchemy; authentication uses JWT, and passwords are stored as salted PBKDF2 hashes. This
+layering keeps presentation logic, business rules, and persistence independent.
+
+% To insert the real figure, replace the \fbox{...} block below with:
+% \includegraphics[width=\textwidth]{system-architecture.png}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{system-architecture.png}
+\caption{System architecture.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Technology Selection}
+Technology choices target runnability, reproducibility, and maintainability, as summarized in
+Table~\ref{tab:tech}. SQLite suits single-machine demonstrations and reproducible experiments;
+SQLAlchemy provides mapping and transactions; FastAPI provides type validation and automatic
+documentation; Vue 3 and Element Plus provide tables, forms, and pagination.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Technology stack and rationale.}
+\label{tab:tech}
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+Layer & Technology & Rationale\\
+\midrule
+Front end & Vue 3 + Element Plus + Vite & Component model, dev proxy, mature table/form components\\
+Communication & Axios + REST/JSON & Simple, debuggable, compatible with FastAPI\\
+Back end & FastAPI + Pydantic & Type validation, dependency injection, automatic API docs\\
+ORM & SQLAlchemy 2.0 & Mapping, sessions, transactions, portability\\
+Database & SQLite 3.51 & Zero configuration, single file, transactional, suitable for a course project\\
+Authentication & PyJWT + PBKDF2 & Stateless tokens, salted hashing\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Request Processing and Authentication}
+After login, the front end stores the JWT in localStorage and sends it as a Bearer token in the
+Authorization header. The backend resolves the user with \texttt{get\_current\_user} and
+restricts management endpoints with \texttt{require\_teacher}; enrollment endpoints additionally
+check teacher-or-self. All responses are constrained by Pydantic models, keeping field types and
+output structure stable.
+
+\subsection{Role-Based Access Control}
+\begin{table}[htbp]
+\centering
+\small
+\caption{Role-based access control.}
+\label{tab:roles}
+\begin{tabularx}{\textwidth}{@{}L c c@{}}
+\toprule
+Operation & Teacher & Student\\
+\midrule
+Login / change own password & Yes & Yes\\
+Student CRUD, batch import, reset password & Yes & No\\
+Course create/update/delete & Yes & No\\
+View course list & Yes & Yes\\
+Enroll / drop & Any student & Self only\\
+View personal timetable & --- & Yes\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Design Principles}
+\begin{itemize}[leftmargin=*]
+\item Separation of concerns: presentation, business rules, and persistence are layered, and
+interfaces are constrained by Pydantic.
+\item Server-side validation first: all enrollment rules are enforced on the server; the front
+end only presents state and interaction.
+\item Single source of truth: major names come from majors, and enrolled counts are computed by
+SQL aggregation.
+\item Least privilege: teacher and student roles are separated; students can operate only on
+their own enrollments.
+\item Reproducibility: initialization, data generation, migration, cleanup, and benchmarks are
+provided as scripts.
+\end{itemize}
+
+% ============================================================
+\section{Database Design}\label{sec:db}
+
+\subsection{Entity-Relationship Model}
+The system has five entities: majors, students, courses, enrollments, and users. A major has
+many students; students and courses form a many-to-many relationship through enrollments; a
+student has zero or one account. The ER diagram is shown in Fig.~\ref{fig:er}.
+
+% To insert the real figure, replace the \fbox{...} block below with:
+% \includegraphics[width=\textwidth]{er-diagram.png}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{er-diagram.png}
+\caption{Entity-relationship diagram.}
+\label{fig:er}
+\end{figure}
+
+\subsection{Relational Schema}
+The relational schema and constraints are summarized in Table~\ref{tab:schema}.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\caption{Relational schema and constraints.}
+\label{tab:schema}
+\begin{tabularx}{\textwidth}{@{}p{0.85in} p{0.65in} L p{1.55in}@{}}
+\toprule
+Relation & Primary key & Main attributes & Constraints\\
+\midrule
+majors & code & name & name unique\\
+students & id & student\_no, name, email, age, grade, major\_code, gender, id\_card &
+student\_no and id\_card unique; major\_code FK\\
+courses & id & course\_code, name, credit, capacity, teacher, major, day, period, start\_time,
+end\_time, weeks & course\_code unique; each session 2 hours\\
+enrollments & id & student\_id, course\_id, enrolled\_at & (student\_id, course\_id) unique; two FKs\\
+users & id & username, hashed\_password, role, student\_id & username unique; student\_id FK\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Functional Dependencies and Normalization}
+The initial students relation contained both major and \mbox{major\_code}. Since
+id $\to$ major and major $\to$ \mbox{major\_code}, and major is not a candidate key, there is a
+transitive dependency id $\to$ major $\to$ \mbox{major\_code}, violating 3NF. Decomposing the relation
+into majors(code, name) and students(..., \mbox{major\_code}) makes \mbox{major\_code} a foreign key, and the
+major name is obtained by a join. The decomposition is lossless (the original relation is
+recovered by joining on majors.code = students.\mbox{major\_code}), and the major $\to$ \mbox{major\_code}
+dependency is preserved by the primary key and uniqueness constraint of the dictionary table.
+Candidate keys and normal forms are summarized in Table~\ref{tab:fd}.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\caption{Candidate keys and normal forms.}
+\label{tab:fd}
+\begin{tabularx}{\textwidth}{@{}p{0.8in} L p{1.3in} p{0.8in}@{}}
+\toprule
+Relation & Non-trivial FDs & Candidate keys & Normal form\\
+\midrule
+majors & code $\to$ name; name $\to$ code & code, name & BCNF\\
+students & id $\to$ all; student\_no $\to$ all; id\_card $\to$ all & id, student\_no, id\_card & 3NF\\
+courses & id $\to$ all; course\_code $\to$ all & id, course\_code & 3NF\\
+enrollments & id $\to$ all; (student\_id, course\_id) $\to$ enrolled\_at & id, (student\_id, course\_id) & BCNF\\
+users & id $\to$ all; username $\to$ all & id, username & 3NF\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The enrolled count of a course is a derived attribute. It is not stored in courses but computed
+by COUNT aggregation, avoiding redundancy and update anomalies. courses.major remains a string
+because it represents both real majors and special categories such as common courses, PE, and
+English; this trade-off is discussed in Section~\ref{sec:disc}.
+
+\subsection{Integrity Constraints}
+The database layer uses primary keys, foreign keys, unique constraints, and a composite unique
+constraint to enforce entity and referential integrity. SQLite does not enforce foreign keys by
+default, so the system executes \texttt{PRAGMA foreign\_keys=ON} on every connection~\cite{sqlite};
+the migration script temporarily disables foreign keys while rebuilding tables and runs
+\texttt{foreign\_key\_check} afterwards. Cross-row and temporal constraints---capacity,
+five-course limit, temporal conflict, credits, and common/PE limits---are enforced by the
+server-side rule engine (Section~\ref{sec:impl}).
+
+\subsection{Indexing Strategy}
+The main indexes and their purposes are listed in Table~\ref{tab:indexes}.
+
+\begin{table}[htbp]
+\centering
+\footnotesize
+\caption{Main indexes and their purposes.}
+\label{tab:indexes}
+\begin{tabularx}{\textwidth}{@{}p{1.45in} p{1.35in} L@{}}
+\toprule
+Index & Relation (columns) & Purpose\\
+\midrule
+ix\_students\_student\_no (unique) & students(student\_no) & Student-number lookup and login\\
+ix\_students\_name & students(name) & Search by name\\
+ix\_students\_major\_code & students(major\_code) & Filter by major; join with majors\\
+id\_card unique constraint & students(id\_card) & De-duplicate identity cards\\
+ix\_courses\_course\_code (unique) & courses(course\_code) & Course-code lookup\\
+ix\_courses\_name & courses(name) & Search by course name\\
+ix\_courses\_major & courses(major) & Filter courses by major\\
+ix\_enrollments\_course\_id & enrollments(course\_id) & Per-course counting; capacity checks\\
+uq\_student\_course (unique) & enrollments(student\_id, course\_id) & Prevent duplicate enrollment\\
+ix\_users\_username (unique) & users(username) & Login lookup\\
+ix\_users\_student\_id & users(student\_id) & Link accounts to students\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+INTEGER PRIMARY KEY in SQLite uses the rowid directly, so an additional index on id is
+unnecessary; such redundant indexes were removed. Indexes are created for foreign keys,
+frequently filtered columns, and login lookups; low-selectivity columns and columns already
+covered by a unique constraint are not duplicated. The benefit of indexing is quantified by the
+ablation study in Section~\ref{sec:eval}.
+
+\subsection{Query Algebra and Representative Queries}
+This section uses relational algebra to explain five representative queries. The complete set of
+eight queries is in \texttt{backend/sample\_queries.sql}.
+
+\subsubsection{Course capacity and remaining seats}
+Let $C$ be courses and $E$ enrollments. The query computes a left outer join
+$C \ltimes E$ and then groups by course:
+$\pi_{\text{code,name,capacity,count,remaining}}(\gamma_{\text{course}}(C \ltimes E))$.
+
+\noindent\textbf{Code 1.} Capacity and remaining seats.
+\begin{lstlisting}
+SELECT c.course_code, c.name, c.capacity,
+       COUNT(e.id) AS enrolled,
+       c.capacity - COUNT(e.id) AS remaining
+FROM courses c
+LEFT JOIN enrollments e ON e.course_id = c.id
+GROUP BY c.id, c.course_code, c.name, c.capacity
+ORDER BY enrolled DESC, c.course_code;
+\end{lstlisting}
+
+\subsubsection{Student timetable}
+The query joins students, enrollments, and courses, and selects the target student with
+$\sigma_{\text{student\_no}=s}$:
+$\pi_{\ldots}(\sigma_{\text{student\_no}=s}(\text{students} \bowtie
+\text{enrollments} \bowtie \text{courses}))$.
+
+\noindent\textbf{Code 2.} Timetable of a student.
+\begin{lstlisting}
+SELECT s.student_no, s.name, c.course_code, c.name AS course_name,
+       c.day, c.start_time, c.end_time, c.weeks
+FROM students s
+JOIN enrollments e ON e.student_id = s.id
+JOIN courses c     ON c.id = e.course_id
+WHERE s.student_no = '2022013738'
+ORDER BY c.day, c.start_time;
+\end{lstlisting}
+
+\subsubsection{Students with no enrollment}
+This is an anti-join / set difference: students $-$ $\pi_{\text{student\_id}}$(enrollments),
+joined with majors to supply the major name. SQL expresses it with NOT EXISTS.
+
+\noindent\textbf{Code 3.} Anti-join with NOT EXISTS.
+\begin{lstlisting}
+SELECT s.student_no, s.name, m.name AS major
+FROM students s
+JOIN majors m ON m.code = s.major_code
+WHERE NOT EXISTS (
+    SELECT 1 FROM enrollments e WHERE e.student_id = s.id
+);
+\end{lstlisting}
+
+\subsubsection{Division: students who completed all courses of their major}
+This query corresponds to relational division: find every student $s$ such that for all courses
+$c$ of the student's major, an enrollment exists. SQL expresses it with a double NOT EXISTS
+(there is no major course that the student has not taken).
+
+\noindent\textbf{Code 4.} Relational division with double NOT EXISTS.
+\begin{lstlisting}
+SELECT s.student_no, s.name, m.name AS major
+FROM students s
+JOIN majors m ON m.code = s.major_code
+WHERE EXISTS (SELECT 1 FROM courses c2 WHERE c2.major = m.name)
+  AND NOT EXISTS (
+      SELECT 1 FROM courses c
+      WHERE c.major = m.name
+        AND NOT EXISTS (
+            SELECT 1 FROM enrollments e
+            WHERE e.student_id = s.id AND e.course_id = c.id
+        )
+  );
+\end{lstlisting}
+
+\subsubsection{Per-major student statistics}
+The query left-joins majors with students and groups by major:
+$\gamma_{\text{major}}(\text{majors} \ltimes \text{students})$.
+
+\noindent\textbf{Code 5.} Per-major student statistics.
+\begin{lstlisting}
+SELECT m.code, m.name AS major,
+       COUNT(s.id) AS student_count,
+       ROUND(AVG(s.age), 1) AS avg_age
+FROM majors m
+LEFT JOIN students s ON s.major_code = m.code
+GROUP BY m.code, m.name
+ORDER BY student_count DESC;
+\end{lstlisting}
+
+\subsection{Data Lifecycle and Migration}
+Four scripts manage the data lifecycle. \texttt{seed.py} creates tables and imports majors,
+courses, and default accounts. \texttt{generate\_data.py} generates students, accounts, and
+enrollments with a fixed random seed, enforcing the five-course, temporal-conflict, and capacity
+rules. \texttt{migrate\_normalize.py} migrates an old database to the 3NF structure while
+preserving data. \texttt{normalize\_enrollments.py} removes historical enrollments that violate
+the current rules. All scripts are idempotent or repeatable and back up the database before
+modification.
+
+% ============================================================
+\section{Implementation}\label{sec:impl}
+
+\subsection{Enrollment Rule Engine}
+The enrollment endpoint applies rules in a fixed order to avoid partial writes and ambiguous
+error messages. The algorithm is shown below.
+
+\noindent\textbf{Code 6.} Enrollment rule engine.
+\begin{lstlisting}
+Algorithm 1 Enroll(student s, course c)
+ 1: if EXISTS enrollment(s, c) then reject "duplicate"
+ 2: if enrolled_count(c) >= capacity(c) then reject "full"
+ 3: if major(c) not in {major(s), common, free} then reject "major"
+ 4: E <- enrollments(s)
+ 5: if |E| >= 5 then reject "max courses"
+ 6: if exists e in E with overlap(c, e) then reject "time conflict"
+ 7: if c is common and s already has common then reject
+ 8: if c is PE and s already has PE then reject
+ 9: if counted_credits(s) + credit(c) > 17 then reject
+10: insert enrollment(s, c); commit
+\end{lstlisting}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Enrollment rules and messages.}
+\label{tab:rules}
+\begin{tabularx}{\textwidth}{@{}c l X@{}}
+\toprule
+\# & Rule & Error message\\
+\midrule
+1 & Duplicate enrollment & The student has already enrolled in this course.\\
+2 & Capacity & The course is full.\\
+3 & Major restriction & Only courses of the student's major can be selected.\\
+4 & Five-course limit & A student can select at most five courses.\\
+5 & Temporal conflict & The class time conflicts with an enrolled course.\\
+6 & Common-course limit & At most one common course can be selected.\\
+7 & PE limit & At most one PE course can be selected.\\
+8 & Credit limit & The total credit cannot exceed 17.\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Temporal Conflict Detection}
+Every course session lasts two hours, in slots 08:30--10:30, 14:00--16:00, and 19:00--21:00. A
+conflict exists only when two courses are on the same day and their intervals overlap; adjacent
+intervals (e.g., 08:30--10:30 and 10:30--12:30) are not a conflict.
+
+\noindent\textbf{Code 7.} Temporal overlap detection.
+\begin{lstlisting}
+def _times_overlap(a, b):
+    if not a.day or a.day != b.day:
+        return False
+    a0, a1 = _to_minutes(a.start_time), _to_minutes(a.end_time)
+    b0, b1 = _to_minutes(b.start_time), _to_minutes(b.end_time)
+    if None in (a0, a1, b0, b1):
+        return False
+    return a0 < b1 and b0 < a1
+\end{lstlisting}
+
+Course create/update endpoints also require a complete day, start time, and end time, and the
+duration must be exactly 120 minutes, so the two-hour rule is enforced at the data entry point.
+
+\subsection{Aggregation and N+1 Avoidance}
+An early implementation used \texttt{len(course.enrollments)} to compute the enrolled count,
+which triggered one lazy load per course and produced an N+1 pattern. The current implementation
+uses a correlated subquery so that the database computes the count in one SELECT:
+
+\noindent\textbf{Code 8.} Correlated subquery for enrolled\_count.
+\begin{lstlisting}
+Course.enrolled_count = column_property(
+    select(func.count(Enrollment.id))
+    .where(Enrollment.course_id == Course.id)
+    .correlate_except(Enrollment)
+    .scalar_subquery()
+)
+\end{lstlisting}
+
+The value is reused by the course list, capacity checks, and the front end, so the enrolled
+count is always computed by the database.
+
+\subsection{Transactions and Concurrency}
+The current implementation performs read--validate--write within a single database session,
+which is correct for single-user demonstration. Under concurrent requests, two transactions
+could both pass the capacity or five-course check and over-enroll. SQLite serializes write
+transactions, which reduces but does not eliminate the risk. Future work can use BEGIN
+IMMEDIATE, conditional inserts, or database constraints/triggers to remove the race
+(Section~\ref{sec:disc}).
+
+\subsection{Front-End Implementation}
+The front end uses Vue 3 Composition API and Element Plus. The teacher interface provides
+student management, course management, and enrollment/drop pages; the student interface provides
+course selection and a timetable. The enrollment page shows the teacher, class time, and
+selected count (x/5), and disables buttons with the reasons full, temporal conflict, or
+five-course limit. The timetable page lays courses out on a weekday $\times$ hour grid. The
+visual language follows the university website.
+
+\subsection{Automated Testing}
+Tests use the Python standard library unittest. Each test creates a temporary SQLite database
+and calls route functions directly, so the tests do not depend on a running service. There are
+19 tests, summarized in Table~\ref{tab:tests}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Test coverage.}
+\label{tab:tests}
+\begin{tabularx}{\textwidth}{@{}l L c@{}}
+\toprule
+Category & Coverage & Count\\
+\midrule
+Enrollment rules & Success, duplicate, capacity, major, common, PE, credits, five-course limit & 9\\
+Temporal rules & Conflict, adjacent intervals, different days & 3\\
+Data integrity & Foreign key, aggregation, major consistency, unknown major & 4\\
+Course constraint & A session must last exactly two hours & 1\\
+Other & Drop, keyword search by major & 2\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ============================================================
+\section{Evaluation and Results}\label{sec:eval}
+
+\subsection{Research Questions and Metrics}
+RQ1 is answered by functional dependency and normal-form analysis. RQ2 is answered by 19
+rule-coverage tests. RQ3 is answered by query latency, index ablation, and query counts.
+Performance metrics are average latency in milliseconds (20 repeats) and the number of SQL
+queries; correctness metrics are test pass rate and rule coverage.
+
+\subsection{Experimental Environment}
+The experimental environment is summarized in Table~\ref{tab:env}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Experimental environment.}
+\label{tab:env}
+\begin{tabularx}{\textwidth}{@{}l l@{}}
+\toprule
+Item & Configuration\\
+\midrule
+Operating system & macOS (Apple Silicon)\\
+Python & 3.13.13\\
+SQLite & 3.51.0\\
+SQLAlchemy & 2.0.52\\
+FastAPI & 0.141.1\\
+Front end & Vue 3 + Element Plus + Vite\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Datasets}
+The datasets used in the evaluation are listed in Table~\ref{tab:datasets}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Datasets used in the evaluation.}
+\label{tab:datasets}
+\begin{tabularx}{\textwidth}{@{}l c c c L@{}}
+\toprule
+Dataset & Students & Courses & Enrollments & Notes\\
+\midrule
+Demo & 5,001 & 200 & 2,000 & Demonstration and screenshots\\
+Scale & 5,000 & 200 & 10,000 & Capacity bound $200\times50$; performance experiments\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Both datasets are synthetic, generated with random seed 42; the Scale dataset is generated in
+about 3.65 seconds. The course catalog contains 67 main courses and 133 sample courses, each with
+capacity 50 and a two-hour session.
+
+\subsection{Query Latency and Index Ablation}
+To isolate the effect of indexes, we removed \texttt{ix\_enrollments\_course\_id},
+\texttt{ix\_courses\_major}, \texttt{ix\_students\_\mbox{major\_code}}, \texttt{ix\_majors\_name},
+\texttt{ix\_students\_name}, and \texttt{ix\_courses\_name} on a copy of the Scale dataset, and
+repeated the same queries. The results are shown in Table~\ref{tab:latency}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Query latency with and without key indexes (Scale, ms, 20 repeats).}
+\label{tab:latency}
+\begin{tabularx}{\textwidth}{@{}L c c L@{}}
+\toprule
+Query & Indexed & Unindexed & Speed-up\\
+\midrule
+Pagination: first page (LIMIT 20) & 0.13 & 0.11 & ---\\
+Pagination: last page (OFFSET 4980) & 0.14 & 0.13 & ---\\
+Keyword search LIKE '\%Wang\%' & 0.95 & 0.84 & --- (B-tree ineffective)\\
+Enrolled count per course (COUNT + GROUP BY) & 0.48 & 2.39 & 5.0$\times$\\
+Course list + enrolled\_count & 0.89 & 30.64 & 34.4$\times$\\
+Enrollments by course & 0.18 & 0.30 & 1.7$\times$\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Per-course counting improves by 5.0$\times$, course-list aggregation by 34.4$\times$, and
+enrollment lookup by course by 1.7$\times$. Pagination scans by rowid, so removing indexes has no
+effect. Keyword search uses a leading wildcard, for which a B-tree cannot be used; the difference
+is measurement noise.
+
+\subsection{N+1 Query Ablation}
+We compared two implementations of the enrolled count on the same dataset: per-course lazy
+loading of course.enrollments, and the correlated-subquery course.enrolled\_count. SQL query
+counts were collected with SQLAlchemy's \texttt{before\_cursor\_execute} event; the results are
+in Table~\ref{tab:nplus1}.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Query counts for two aggregation implementations (200 courses).}
+\label{tab:nplus1}
+\begin{tabularx}{\textwidth}{@{}L c c@{}}
+\toprule
+Implementation & SQL queries & Time (ms)\\
+\midrule
+Per-course \texttt{len(course.enrollments)} & 200 & 43.2\\
+Correlated subquery \texttt{course.enrolled\_count} & 1 & 0.02\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The correlated subquery reduces 200 queries to one and the time from 43.2~ms to 0.02~ms. This
+shows that ORM implicit lazy loading is a common performance trap; explicit aggregation or joins
+avoid it.
+
+\subsection{Query Plans}
+With indexes, per-course counting uses the covering index
+\texttt{ix\_enrollments\_course\_id}, course filtering uses \texttt{ix\_courses\_major}, and the
+major join uses \texttt{ix\_majors\_name} and \texttt{ix\_students\_\mbox{major\_code}}. After removing
+the indexes, per-course counting degenerates to a full scan of the composite unique index,
+course filtering to a table scan, and the student join to a scan. Representative output is shown
+below.
+
+\noindent\textbf{Code 9.} Query plans before and after index removal.
+\begin{lstlisting}
+-- Indexed
+SEARCH enrollments USING COVERING INDEX ix_enrollments_course_id (course_id=?)
+SEARCH courses USING COVERING INDEX ix_courses_major (major=?)
+SEARCH s USING COVERING INDEX ix_students_major_code (major_code=?)
+
+-- After dropping indexes
+SCAN enrollments USING COVERING INDEX sqlite_autoindex_enrollments_1
+SCAN courses
+SCAN s
+\end{lstlisting}
+
+\subsection{Correctness and Rule Coverage}
+All 19 unit tests pass. They cover duplicate enrollment, capacity, major restriction, common/PE
+limits, 17 credits, five-course limit, temporal conflict, adjacent intervals, different days,
+foreign-key enforcement, aggregation, major consistency, unknown majors, and the two-hour
+session rule. Tests use a temporary database and do not modify the demo database. This supports
+the RQ2 conclusion: rules are enforced in a fixed order on the server side, and boundary cases
+are handled correctly.
+
+\subsection{Usability}
+The interface is role-specific. The enrollment page shows the teacher and class time, and
+buttons are disabled automatically for full courses, temporal conflicts, and the five-course
+limit, reducing invalid submissions. The timetable page lays courses out on a weekday $\times$
+hour grid. Suggested screenshots are shown below.
+
+% To insert a real figure, replace the corresponding \fbox{...} block with:
+% \includegraphics[width=\textwidth]{login.png}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{login.png}
+\caption{Login page.}
+\label{fig:login}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{teacher-students.png}
+\caption{Teacher-side student management.}
+\label{fig:teacher}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{student-enroll.png}
+\caption{Student enrollment page.}
+\label{fig:enroll}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{timetable.png}
+\caption{Student timetable.}
+\label{fig:timetable}
+\end{figure}
+
+\subsection{Threats to Validity}
+\begin{itemize}[leftmargin=*]
+\item Internal validity: experiments are single-machine and single-user; concurrent writes and
+long transactions were not measured.
+\item External validity: student and enrollment data are synthetic; 133 of the 200 courses are
+sample courses, so a real curriculum may differ.
+\item Construct validity: performance is measured only by latency and query count, not by
+memory, throughput, or write amplification.
+\item Conclusion validity: no comparison with other systems or databases was performed; the
+numbers support relative comparisons rather than absolute rankings.
+\end{itemize}
+
+\subsection{Summary of Findings}
+The experiments support three conclusions: (1) decomposing the major dictionary removes the
+transitive dependency and achieves 3NF/BCNF without data loss; (2) a server-side rule engine with
+foreign keys and uniqueness constraints can reliably enforce cross-row and temporal constraints
+at the application level; and (3) indexes and query style have a large effect on
+performance---index removal causes a 5--34$\times$ slowdown, and N+1 causes a 200$\times$ increase
+in query count.
+
+% ============================================================
+\section{Challenges and Lessons Learned}\label{sec:challenges}
+
+\subsection{Migrating to 3NF without losing data}
+The initial schema stored both the major name and the major code in \texttt{students}, which
+created a transitive dependency from major to \mbox{major\_code}. Removing the column directly
+would have lost the major names, while adding a foreign key would have required rebuilding the
+table. We therefore created a \texttt{majors} dictionary, built a new \texttt{students} table with
+\mbox{major\_code} as a foreign key, copied the data with a lookup subquery, dropped the old table,
+and rebuilt the indexes. The migration was first tested on a copy and the production database was
+backed up before execution. The lesson is that normalization is not only a schema edit: it is a
+data migration that must preserve existing rows and constraints.
+
+\subsection{SQLite foreign keys are disabled by default}
+Declaring \texttt{FOREIGN KEY} in the schema does not make SQLite enforce it. The application
+executes \texttt{PRAGMA foreign\_keys=ON} on every connection, while the migration script turns
+foreign keys off during the table rebuild and runs \texttt{foreign\_key\_check} afterwards. Without
+this step, orphan enrollments could be inserted and the database would still appear valid.
+
+\subsection{Keeping historical enrollments consistent}
+When the timetable was changed to fixed two-hour slots and the five-course limit was introduced,
+some previously generated enrollments became invalid: a student could have more than five courses
+or two courses in the same time slot. We wrote \texttt{normalize\_enrollments.py} to keep a valid
+subset of each student's enrollments and remove the rest; six records were removed in the demo
+database. This showed that changing a business rule requires a data cleanup or migration, not
+only a code change.
+
+\subsection{Avoiding N+1 queries in an ORM}
+An early implementation computed the enrolled count by loading each course's enrollments and
+taking their length. On the 200-course dataset this issued one query for the course list plus
+one lazy load per course, for a total of 200 queries and 43.2~ms. Replacing it with a correlated
+subquery reduced the cost to one query and 0.02~ms. The lesson is that ORM convenience
+can hide an N+1 pattern; explicit aggregation or a join should be used for list views.
+
+\subsection{Concurrency and the check-then-insert race}
+The capacity, five-course, and temporal-conflict rules are implemented as read--validate--write
+logic. Under concurrent requests, two transactions could both pass the checks before either
+inserts, producing over-enrollment. SQLite serializes write transactions, which reduces but does
+not eliminate the risk. A production system should use \texttt{BEGIN IMMEDIATE}, conditional
+inserts, or a database with row-level locking such as PostgreSQL.
+
+\subsection{Lessons learned}
+Four lessons emerged. First, schema normalization directly affects maintenance: the
+\texttt{majors} decomposition made major-name updates a single-row operation. Second, constraints
+belong at different layers: uniqueness and referential integrity are enforced by the database,
+while cross-row and temporal rules require server-side logic. Third, indexing must be evaluated
+with query plans and ablation rather than assumed; the index ablation showed a 5--34$\times$
+difference. Fourth, reproducible data generation, cleanup scripts, and automated tests are as
+important as the application code, because they make the behavior auditable and the evaluation
+repeatable.
+
+% ============================================================
+\section{Discussion}\label{sec:disc}
+
+\subsection{Principal Findings}
+First, normalization is not formalism: extracting \mbox{major\_code} from students removes a transitive
+dependency and makes a major-name change a single-row update, avoiding update anomalies. Second,
+where constraints are enforced determines reliability: server-side rules cannot be bypassed by
+the front end, while simple constraints (uniqueness, foreign keys) at the database layer protect
+against application omissions. Third, ORM convenience comes with implicit behavior: lazy loading
+and N+1 are common traps, and explicit aggregation and joins are necessary.
+
+\subsection{Limitations}
+\begin{itemize}[leftmargin=*]
+\item SQLite is a single-writer model and is not suitable for high-concurrency writes; the
+capacity and five-course checks have a check-then-insert race.
+\item No concurrent stress test or multi-user usability study was conducted.
+\item The data are synthetic and the course catalog contains sample courses; a real curriculum
+may differ.
+\item No horizontal comparison with PostgreSQL/MySQL or other registration systems was made.
+\item courses.major is not a foreign key because it includes special categories, leaving a risk
+of spelling inconsistencies.
+\end{itemize}
+
+\subsection{Future Work}
+\begin{itemize}[leftmargin=*]
+\item Migrate to PostgreSQL and use row-level locks, SERIALIZABLE isolation, or conditional
+inserts to remove the capacity race.
+\item Introduce FTS5 full-text indexes for course and teacher names instead of leading-wildcard
+LIKE queries.
+\item Replace deep OFFSET pagination with keyset pagination.
+\item Add CI (tests plus front-end build) and more complete HTTP-level integration tests.
+\item Study timetable optimization: generate conflict-free schedules under capacity, teacher,
+room, and time constraints.
+\end{itemize}
+
+% ============================================================
+\section{Conclusion}\label{sec:concl}
+This paper designed and implemented a full-stack course registration system on a relational
+database. By identifying and decomposing the transitive dependency major $\to$ \mbox{major\_code}, the
+core relations reach 3NF/BCNF. A server-side rule engine, foreign keys, and uniqueness
+constraints reliably enforce capacity, credits, the five-course limit, and temporal conflicts. A
+correlated subquery and index design keep main queries below 1~ms on 5,000 students and 10,000
+enrollments. Index ablation and an N+1 experiment quantify the effect of design decisions.
+Limitations include single-machine SQLite, synthetic data, and the absence of a concurrency
+evaluation; future work will migrate to a concurrent database and add FTS5, keyset pagination,
+and CI.
+
+% ============================================================
+\section*{Contribution Statement}
+Sicheng Li: research question, database design, backend implementation, and manuscript draft.
+Mengran Pang: front-end implementation and visualization. Yichao Wang: data preparation, testing, and
+result analysis. Shiyu Mei: experiment reproduction, manuscript revision, and demo video. All
+authors reviewed and approved the final manuscript.
+
+\section*{Links to Deliverables}
+Source code, schema, sample queries, tests, and benchmark scripts:
+
+\noindent\url{https://github.com/N1KO-l/course-registration}
+
+\noindent Video demonstration: \url{https://www.bilibili.com/video/BV1NbkqzTEKu/}
+
+% ============================================================
+% References: numbered as 1., 2., ... (not [1])
+\makeatletter
+\renewcommand{\@biblabel}[1]{#1.}
+\makeatother
+
+\begin{thebibliography}{99}
+
+\bibitem{codd}
+Codd, E. F. A Relational Model of Data for Large Shared Data Banks.
+\textit{Communications of the ACM}, 1970, 13(6): 377--387.
+
+\bibitem{bernstein}
+Bernstein, P. A. Synthesizing Third Normal Form Relations from Functional Dependencies.
+\textit{ACM Transactions on Database Systems}, 1976, 1(4): 277--298.
+
+\bibitem{hevner}
+Hevner, A. R., March, S. T., Park, J., Ram, S. Design Science in Information Systems Research.
+\textit{MIS Quarterly}, 2004, 28(1): 75--105.
+
+\bibitem{rg}
+Ramakrishnan, R., Gehrke, J. \textit{Database Management Systems}. 3rd ed. McGraw-Hill, 2003.
+
+\bibitem{sqlite}
+SQLite Documentation. \url{https://www.sqlite.org/docs.html} (accessed 2026-11).
+
+\bibitem{sqlalchemy}
+SQLAlchemy 2.0 Documentation. \url{https://docs.sqlalchemy.org/en/20/} (accessed 2026-11).
+
+\bibitem{fastapi}
+FastAPI Documentation. \url{https://fastapi.tiangolo.com/} (accessed 2026-11).
+
+\bibitem{vue}
+Vue 3 Documentation. \url{https://vuejs.org/guide/} (accessed 2026-11).
+
+\bibitem{element}
+Element Plus Documentation. \url{https://element-plus.org/} (accessed 2026-11).
+
+\bibitem{cityu}
+City University of Hong Kong (Dongguan). \url{https://cityu-dg.edu.cn/} (accessed 2026-11).
+
+\end{thebibliography}
+
+% ============================================================
+\clearpage
+\section*{Appendix A\quad Group Information}
+\setcounter{table}{0}
+\renewcommand{\thetable}{A\arabic{table}}
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Group information.}
+\label{tab:group}
+\begin{tabularx}{\textwidth}{@{}l l l L@{}}
+\toprule
+Name & Major & Student ID & Role\\
+\midrule
+Sicheng Li & Data Science & 72640145 & Database design / backend\\
+Mengran Pang & Data Science & 72640410 & Front end / interaction\\
+Yichao Wang & Data Science & 72640030 & Testing / evaluation\\
+Shiyu Mei & Data Science & 72640237 & Report / video\\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section*{Appendix B\quad Reproduction Commands}
+All commands are run from the project root.
+
+\noindent\textbf{Code A1.} Backend initialization and evaluation.
+\begin{lstlisting}
+cd backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+
+.venv/bin/python seed.py
+.venv/bin/python -m unittest discover -s tests -v
+.venv/bin/python scripts/generate_data.py --students 5000 --enrollments 10000 --seed 42
+.venv/bin/python scripts/normalize_enrollments.py --dry-run
+.venv/bin/python scripts/normalize_enrollments.py
+.venv/bin/python scripts/benchmark.py
+.venv/bin/uvicorn app.main:app --reload --port 8000
+\end{lstlisting}
+
+\noindent\textbf{Code A2.} Frontend development server.
+\begin{lstlisting}
+cd frontend
+npm install
+npm run dev
+# http://localhost:5173
+\end{lstlisting}
+
+Default accounts: teacher / teacher123; students use their student number or e-mail, with
+initial password 123456.
+
+\end{document}
